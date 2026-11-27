@@ -100,4 +100,117 @@ tcpdump -nn -r out/zfp-w29-nosync/0/switch.pcap udp            # compressed size
 
 `trunc_codec.v` (the earlier fp32 -> bf16 truncation test) is no longer built.
 
+## Benchmarking
+
+Compares three ways of sending fp32 arrays from host1 to host0 over UDP:
+
+| `MODE` | What happens | NIC involved? |
+|---|---|---|
+| `raw` | plain UDP, no compression | no (packets pass through) |
+| `cpu` | the app compresses before `sendto` and decompresses after `recvfrom`, in software | no |
+| `nic` | the app sends plain floats marked with DSCP 13, and the NICs compress/decompress | yes |
+
+The software coder (`scripts/guest/zfp_sw.c`) is bit-exact with the RTL, so `cpu` and `nic` produce the same bytes on the wire and the same decoded data; only *where* the work happens differs.
+
+All commands below are run from the repo root after `source env.sh`.
+
+### 1. Sanity checks w/o sim
+
+```sh
+nic-app/tb/run.sh                 # RTL codec vs the Python model, with W set
+scripts/test_zfp_sw.py            # C software coder vs the Python model, bit for bit
+```
+
+they should pass
+
+### 2. Compression ratio and error (no sim)
+
+The ratio and error depend only on the data and `W`, not on the network, so measure them directly on the host:
+
+```sh
+gcc -O2 -o /tmp/zbench scripts/guest/zbench.c scripts/guest/zfp_sw.c -lm
+for w in 21 29 45; do
+  /tmp/zbench quality --w $w --pkt 1472 --data zfp_compress_decompress/32_2048.bin
+done
+```
+
+Each prints a `ZBENCH {...}` line with `payload_ratio` (including the 6-byte header per packet), `max_abs_err`, `max_rel_err`, `rmse`, `psnr_db` and `roundtrip_ns_per_float` (CPU cost of the software coder on this machine). `--data` takes any file of little-endian fp32 values, or `sine` for a generated signal.
+
+### 3. Network benchmarks in the simulation
+
+`experiments/zfp_bench.py` boots both hosts and runs `zbench` on them. Everything is set with environment variables:
+
+| Variable | Values | Default |
+|---|---|---|
+| `BENCH` | `stream` (throughput) or `pingpong` (round-trip latency) | `stream` |
+| `MODE` | `raw`, `cpu`, `nic` | `raw` |
+| `ZFP_W` | `21`, `29`, `45` (bits per 4 floats: 6.1x, 4.4x, 2.8x) | `29` |
+| `PKT` | uncompressed payload bytes per datagram, multiple of 4, 16-1472 | `1472` |
+| `COUNT` | number of datagrams (stream) or round trips (pingpong) | `2000` / `200` |
+| `RATE` | stream only: offered payload rate in Mbit/s, `0` = as fast as possible | `0` |
+| `DATA` | fp32 file relative to the repo, or `sine` | `zfp_compress_decompress/32_2048.bin` |
+| `SIMB_SYNC` | `1` = synchronized (real timing, very slow), `0` = not | `0` |
+
+Examples:
+
+```sh
+# throughput, each mode
+MODE=raw simbricks-run --verbose experiments/zfp_bench.py
+MODE=cpu simbricks-run --verbose experiments/zfp_bench.py
+MODE=nic simbricks-run --verbose experiments/zfp_bench.py
+
+# latency with small packets
+BENCH=pingpong MODE=nic PKT=256 simbricks-run --verbose experiments/zfp_bench.py
+
+# if you want to change the compression rate the NIC has to be rebuilt
+ZFP_BLOCK_BITS=45 ./setup.sh corundum
+MODE=nic ZFP_W=45 simbricks-run --verbose experiments/zfp_bench.py
+```
+
+Each run lands in `out/zb-<bench>-<mode>-w<W>-p<PKT>-<sync|nosync>/<run #>/`, with the guests' output in `output/out.json` and every data frame on the wire in `switch.pcap`. Look at one run:
+
+```sh
+scripts/show_output.py out/zb-stream-nic-w29-p1472-nosync/0 -g ZBENCH
+```
+
+The receiver checks every packet it gets against the expected decoded data (`verified` vs `corrupt`), so a run with `corrupt > 0` means something in the datapath is broken.
+
+### 4. Collect results
+
+```sh
+scripts/collect.py                # every out/zb-* run -> results.csv
+scripts/collect.py out/zb-stream-* -o stream.csv
+```
+
+One row per run. The main columns:
+
+| Column | Meaning |
+|---|---|
+| `wire_ratio` | original payload bytes / UDP payload bytes actually on the wire (from `switch.pcap`) |
+| `recv_goodput_mbps` | uncompressed data delivered to the receiving app per second (*effective throughput*) |
+| `recv_udp_mbps` | UDP payload bits per second that crossed the link |
+| `link_util` | wire bits (incl. Ethernet framing) / (16 Gb/s x receive time); change the line rate with `--link-gbps` |
+| `recv_loss` | fraction of datagrams that never arrived |
+| `send_cpu_util`, `recv_cpu_util` | CPU time / elapsed time on each host (each guest has 1 core) |
+| `send_cpu_s_per_gb`, `recv_cpu_s_per_gb` | CPU seconds per GB of uncompressed data |
+| `send_codec_s`, `recv_codec_s` | time spent in the software coder (cpu mode only) |
+| `pp_rtt_median_us`, `pp_rtt_p99_us`, ... | round-trip latency, app to app, including compression on both ends |
+| `recv_max_abs_err`, `recv_psnr_db`, ... | error of the decoded data vs the original |
+
+### Synchronized vs unsynchronized
+
+**Only synchronized runs (`SIMB_SYNC=1`) give meaningful timing.** Unsynchronized runs are fine for checking that everything works (ratio, `verified`, error), but goodput, latency, CPU utilization and loss are not real there: each simulator runs at its own speed, so the receiver can fall behind and drop packets.
+
+Synchronized runs are about 3,800x slower than real time, so 1 simulated second takes about an hour. Keep them small (e.g. `COUNT=200` for stream, `COUNT=20` for pingpong) and run several at once in separate shells; the machine has plenty of cores. Booting the guests also counts toward that time, so try one small run first to see how long a synchronized run takes:
+
+```sh
+SIMB_SYNC=1 BENCH=pingpong MODE=nic PKT=256 COUNT=20 simbricks-run --verbose experiments/zfp_bench.py
+```
+
+### Known caveats
+
+- QEMU's synchronized mode models CPU time as a fixed number of instructions per nanosecond (3 GHz), so software compression time is approximate, not cycle-accurate.
+- The simulated Ethernet link has latency but no bandwidth limit; the only limit is the NIC's 64-bit x 250 MHz datapath. In practice the host is likely the bottleneck, so compression shows up as fewer bytes on the wire and less link time, not as higher goodput.
+- The software coder is a direct port of the RTL's serial bit-plane loop (about 150 ns per float to compress and decompress on the CloudLab host), not an optimized CPU implementation.
+
 FYI, interrupted runs can leave sims running (sync-mode QEMU ignores SIGTERM). Check with `pgrep -af 'simb_|qemu-system'` and `kill -9` anything left running.

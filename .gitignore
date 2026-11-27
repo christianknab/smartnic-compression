@@ -5,3 +5,7 @@ out/
 __pycache__/
 # testbench output (nic-app/tb/run.sh)
 nic-app/tb/build/
+# zbench guest binary (experiments/zfp_bench.py)
+scripts/build/
+# scripts/collect.py output
+results.csv
