@@ -1,16 +1,20 @@
-"""Functional test of the NIC's fp32 -> bf16 UDP truncation (nic-app/rtl).
+"""Functional test of the NIC's ZFP UDP compression (nic-app/rtl).
 
 Same topology as corundum_qemu_vp.py. host1 (10.0.0.2) sends float datagrams
-with scripts/guest/udp_floats.py, NIC1 truncates them, NIC0 widens them again,
-and host0 (10.0.0.1) checks what arrives and prints PASS/FAIL per datagram.
+with scripts/guest/udp_floats.py, NIC1 compresses them, NIC0 decompresses them,
+and host0 (10.0.0.1) checks what arrives against the bit-exact model in
+nic-app/tb/zfp_vectors.py and prints PASS/FAIL per datagram.
 
     source env.sh
-    simbricks-run --verbose experiments/trunc_udp.py
+    simbricks-run --verbose experiments/zfp_udp.py
     scripts/show_output.py -s host0 -g recv:
+
+ZFP_W (default 29) must match the ZFP_BLOCK_BITS simb_corundum was built with
+(ZFP_BLOCK_BITS=W ./setup.sh corundum).
 
 The switch also dumps every frame it forwards, i.e. the compressed sizes:
 
-    tcpdump -nn -r out/trunc-nosync/<run>/switch.pcap udp
+    tcpdump -nn -r out/zfp-w29-nosync/<run>/switch.pcap udp
 """
 
 import os
@@ -30,9 +34,11 @@ SYNC = os.environ.get("SIMB_SYNC", "0") == "1"
 _repo = Path(__file__).resolve().parent.parent
 img_dir = Path(os.environ.get("SIMB_ROOT", _repo / ".simbricks")) / "images" / "base"
 test_script = _repo / "scripts" / "guest" / "udp_floats.py"
+zfp_model = _repo / "nic-app" / "tb" / "zfp_vectors.py"
+W = int(os.environ.get("ZFP_W", "29"))
 
 # 1. System Configuration (Hardware & Topology)
-syst = system.System("corundum-trunc")
+syst = system.System("corundum-zfp")
 
 base_disk = system.ExternalDiskImage(
     syst,
@@ -63,6 +69,8 @@ def add_test_app(host: corundum_sys.CorundumLinuxHost, cmds: list[str]) -> syste
     app = system.GenericRawCommandApplication(host, cmds)
     # shows up in the guest as /tmp/guest/udp_floats.py
     app.add_config_file(system.ConfigFileArtifact("udp_floats.py", test_script))
+    # the receiver's reference model, imported by udp_floats.py
+    app.add_config_file(system.ConfigFileArtifact("zfp_vectors.py", zfp_model))
     host.add_app(app)
     return app
 
@@ -70,7 +78,7 @@ def add_test_app(host: corundum_sys.CorundumLinuxHost, cmds: list[str]) -> syste
 host0, nic0 = add_host("host0", "10.0.0.1")
 host1, nic1 = add_host("host1", "10.0.0.2")
 
-add_test_app(host0, ["python3 /tmp/guest/udp_floats.py recv"])
+add_test_app(host0, [f"python3 /tmp/guest/udp_floats.py recv --w {W}"])
 sender = add_test_app(
     host1,
     [
@@ -92,7 +100,7 @@ sim = sim_helpers.simple_simulation(
     },
 )
 # also the output directory: out/<name>/<run>/output/out.json
-sim.name = "trunc-sync" if SYNC else "trunc-nosync"
+sim.name = f"zfp-w{W}-" + ("sync" if SYNC else "nosync")
 for s in sim.all_simulators():
     if isinstance(s, qemu_sim.QemuSim):
         # The guest kernel needs its initramfs (ahci driver) to mount /dev/sda1.

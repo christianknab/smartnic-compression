@@ -1,70 +1,96 @@
 #!/usr/bin/env python3
-"""Checks the NIC's fp32 -> bf16 UDP truncation end to end (runs in the guests).
+"""Checks the NIC's ZFP UDP compression end to end (runs in the guests).
 
-    udp_floats.py recv            # on the receiver, prints one line per datagram
+    udp_floats.py recv --w W      # on the receiver, prints one line per datagram
     udp_floats.py send <ip>       # on the sender
 
-The sender sends every entry of CASES once. The first float of each datagram is
-its case index (exact in bf16), so the receiver knows what it should get: for
-"trunc" cases the payload with the low 16 bits of every float zeroed, for
-"exact" cases the payload unchanged (other port, too short, or not a whole
-number of floats -- the NIC must leave those alone).
+The sender sends every entry of CASES once. Each case has a unique (port,
+length), so the receiver knows which one arrived. For "zfp" cases it expects
+the payload after one round trip through the bit-exact model of the NIC's
+encoder/decoder (zfp_vectors.py, copied next to this script); for "exact" cases
+the payload unchanged (other port, too short, not a whole number of floats, or
+not marked with the DSCP -- the NIC must leave those alone).
+
+W (bits per block of 4 floats) must match the ZFP_BLOCK_BITS the NICs were
+built with.
 """
 
+import math
+import os
 import random
 import socket
 import struct
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from zfp_vectors import decode_block, encode_block  # noqa: E402
+
 PORT = 5555
 OTHER_PORT = 5556
 DSCP = 13
 
-# (port, payload bytes, expected result)
+# (port, payload bytes, DSCP marked, expected result, data kind)
 CASES = [
-    (PORT, 362 * 4, "trunc"),       # 1448 B, what a full TCP-sized segment would carry
-    (PORT, 368 * 4, "trunc"),       # 1472 B, largest that fits a 1500 B MTU
-    (PORT, 9 * 4, "trunc"),         # smallest the NIC compresses (odd float count)
-    (PORT, 10 * 4, "trunc"),        # even float count: other final-beat alignment
-    (PORT, 100 * 4, "trunc"),
-    (PORT, 8 * 4, "exact"),         # below the minimum
-    (PORT, 100 * 4 + 2, "exact"),   # not a whole number of floats
-    (OTHER_PORT, 362 * 4, "exact"),  # not our port
+    (PORT, 368 * 4, True, "zfp", "smooth"),     # 1472 B, largest that fits a 1500 B MTU
+    (PORT, 362 * 4, True, "zfp", "noise"),      # 1448 B
+    (PORT, 4 * 4, True, "zfp", "smooth"),       # 16 B, smallest the NIC compresses
+    (PORT, 5 * 4, True, "zfp", "noise"),        # partial last block
+    (PORT, 10 * 4, True, "zfp", "smooth"),      # partial block, odd 8-byte word count
+    (PORT, 100 * 4, True, "zfp", "noise"),
+    (PORT, 3 * 4, True, "exact", "smooth"),     # below the minimum
+    (PORT, 100 * 4 + 2, True, "exact", "noise"),  # not a whole number of floats
+    (OTHER_PORT, 361 * 4, True, "exact", "noise"),  # not our port
+    (PORT, 101 * 4, False, "exact", "smooth"),  # not marked with the DSCP
 ]
 
 
 def payload(idx: int) -> bytes:
-    _, nbytes, _ = CASES[idx]
+    _, nbytes, _, _, kind = CASES[idx]
     rng = random.Random(idx)
     nfloats = nbytes // 4
-    vals = [float(idx)] + [rng.uniform(-1000.0, 1000.0) for _ in range(nfloats - 1)]
+    if kind == "smooth":
+        a, ph = rng.uniform(1.0, 100.0), rng.uniform(0, 6.28)
+        vals = [a * math.sin(ph + 0.05 * i) for i in range(nfloats)]
+    else:
+        vals = [rng.uniform(-1000.0, 1000.0) for _ in range(nfloats)]
     data = struct.pack(f"<{nfloats}f", *vals)
     return data + bytes(rng.randrange(256) for _ in range(nbytes - len(data)))
 
 
-def truncate(data: bytes) -> bytes:
-    out = bytearray(data)
-    for i in range(0, len(out) - len(out) % 4, 4):
-        out[i] = out[i + 1] = 0     # little endian: bytes 0-1 are the low mantissa bits
-    return bytes(out)
+def zfp_roundtrip(data: bytes, w: int) -> bytes:
+    """What the receiving host should get: every block of 4 floats (last one
+    zero padded) through encode_block/decode_block."""
+    padded = data + b"\0" * (-len(data) % 16)
+    out = b"".join(
+        struct.pack("<4I", *decode_block(
+            encode_block(list(struct.unpack_from("<4I", padded, i)), w), w))
+        for i in range(0, len(padded), 16))
+    return out[:len(data)]
 
 
-def max_rel_err(sent: bytes, got: bytes) -> float:
+def errors(sent: bytes, got: bytes) -> tuple[float, float]:
+    """(max abs err, max rel err) over the floats both have."""
     n = min(len(sent), len(got)) // 4
     a = struct.unpack(f"<{n}f", sent[:n * 4])
     b = struct.unpack(f"<{n}f", got[:n * 4])
-    return max((abs(x - y) / abs(x) for x, y in zip(a, b) if x != 0.0), default=0.0)
+    pairs = [(x, y) for x, y in zip(a, b) if math.isfinite(x) and math.isfinite(y)]
+    max_abs = max((abs(x - y) for x, y in pairs), default=0.0)
+    max_rel = max((abs(x - y) / abs(x) for x, y in pairs if x != 0.0), default=0.0)
+    return max_abs, max_rel
 
 
-def recv() -> None:
+def recv(w: int) -> None:
+    by_key = {(port, nbytes): i for i, (port, nbytes, *_) in enumerate(CASES)}
+    assert len(by_key) == len(CASES), "cases must have unique (port, length)"
+
     socks = []
     for port in (PORT, OTHER_PORT):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind(("0.0.0.0", port))
         s.settimeout(0.1)
         socks.append(s)
-    print("recv: listening", flush=True)
+    print(f"recv: listening, W={w}", flush=True)
 
     passed = 0
     seen = set()
@@ -76,40 +102,46 @@ def recv() -> None:
             except socket.timeout:
                 continue
             port = s.getsockname()[1]
-            idx = int(struct.unpack("<f", data[:4])[0]) if len(data) >= 4 else -1
-            if not 0 <= idx < len(CASES):
+            idx = by_key.get((port, len(data)))
+            if idx is None:
                 print(f"recv: port {port}: {len(data)} B, unknown case -> FAIL", flush=True)
                 continue
             seen.add(idx)
-            case_port, _, kind = CASES[idx]
+            kind = CASES[idx][3]
             sent = payload(idx)
-            want = truncate(sent) if kind == "trunc" else sent
-            ok = data == want and port == case_port
+            want = zfp_roundtrip(sent, w) if kind == "zfp" else sent
+            ok = data == want
             passed += ok
+            max_abs, max_rel = errors(sent, data)
             print(f"recv: case {idx} port {port}: {len(data)} B, expect {kind}, "
-                  f"max rel err {max_rel_err(sent, data):.2e} -> {'PASS' if ok else 'FAIL'}",
-                  flush=True)
-            if not ok and len(data) == len(want):
-                bad = next(i for i in range(len(data)) if data[i] != want[i])
-                print(f"recv:   first mismatch at byte {bad}: got {data[bad:bad+8].hex()} "
-                      f"want {want[bad:bad+8].hex()}", flush=True)
+                  f"max abs err {max_abs:.3e}, max rel err {max_rel:.2e} "
+                  f"-> {'PASS' if ok else 'FAIL'}", flush=True)
+            if not ok:
+                if data == sent:
+                    print("recv:   arrived uncompressed (NIC did not touch it)", flush=True)
+                else:
+                    bad = next(i for i in range(len(data)) if data[i] != want[i])
+                    print(f"recv:   first mismatch at byte {bad}: got {data[bad:bad+8].hex()} "
+                          f"want {want[bad:bad+8].hex()}", flush=True)
     print(f"recv: RESULT {passed}/{len(CASES)} passed, "
           f"missing cases {sorted(set(range(len(CASES))) - seen)}", flush=True)
 
 
 def send(ip: str) -> None:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    marked = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     # opt this socket's datagrams in to NIC compression
-    s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, DSCP << 2)
-    for idx, (port, nbytes, kind) in enumerate(CASES):
-        s.sendto(payload(idx), (ip, port))
-        print(f"send: case {idx} -> port {port}, {nbytes} B, expect {kind}", flush=True)
+    marked.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, DSCP << 2)
+    plain = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for idx, (port, nbytes, mark, kind, _) in enumerate(CASES):
+        (marked if mark else plain).sendto(payload(idx), (ip, port))
+        print(f"send: case {idx} -> port {port}, {nbytes} B, "
+              f"{'marked' if mark else 'unmarked'}, expect {kind}", flush=True)
         time.sleep(0.2)
 
 
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "recv":
-        recv()
+        recv(int(sys.argv[3]) if len(sys.argv) >= 4 and sys.argv[2] == "--w" else 29)
     elif len(sys.argv) >= 3 and sys.argv[1] == "send":
         send(sys.argv[2])
     else:

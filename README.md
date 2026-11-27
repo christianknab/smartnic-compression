@@ -74,20 +74,30 @@ UDP datagrams to port 5555 that are marked with DSCP=13 and whose payload is a w
 - **RX**: `zfp_rx_codec.v`, in `mqnic_app_block.v` ahead of Corundum's RX checksum. It decodes the blocks, restores the original header and sets the UDP checksum to 0 (lossy data can never match the sender's checksum).
 - **Wire format**: the compressed UDP payload starts with a 6-byte header (original length, `W`, version) followed by the packed blocks, LSB first. See the top of `zfp_tx_codec.v`.
 - **Which packets get decompressed**: RX doesn't look at the DSCP. TX sets the IP reserved flag bit on every packet it compresses, and RX decompresses only packets with that bit and a valid codec header, then clears the bit.
-- **Settings**: port, DSCP and `W` are in `zfp_config.vh`; both NICs must use the same port and `W`.
-- **Encoder/decoder**: `zfp_encode.v` / `zfp_decode.v` are placeholders (they keep the top `W/4` bits of each float) to be replaced by the real ZFP modules with the same ports: 4 floats in (value 0 in bits [31:0]), `W` bits out, `out_valid` a fixed number of cycles after `in_valid`, no stall input. The wrappers handle any latency.
+- **Settings**: port, DSCP and `W` are in `zfp_config.vh`; both NICs must use the same port and `W`. To build the NIC with another `W` without editing the file: `ZFP_BLOCK_BITS=45 ./setup.sh corundum`.
+- **Encoder/decoder**: `zfp_encode.sv` / `zfp_decode.sv` wrap the ZFP cores `zfp_comp.sv` / `zfp_decomp.sv`: 4 floats in (value 0 in bits [31:0]), `W` bits out, `out_valid` a fixed number of cycles after `in_valid`, no stall input. The codec wrappers handle any latency.
 
 Packets are handled one at a time, with about 7 idle cycles per packet while the header is buffered.
 
 Testbench (TX codec -> Corundum's unmodified checksum block -> RX codec, random gaps and stalls, every frame compared byte for byte against a Python model):
 
 ```sh
-nic-app/tb/run.sh          # all W x placeholder latencies; output in nic-app/tb/build/
-nic-app/tb/run.sh 29 1     # one configuration
+nic-app/tb/run.sh                  # all W; output in nic-app/tb/build/
+nic-app/tb/run.sh 29               # one configuration
+nic-app/tb/run.sh --skip-payload   # framing/checksums only, not the ZFP bytes
 ```
 
-When the real encoder/decoder go in, `encode_block()`/`decode_block()` in `nic-app/tb/zfp_vectors.py` need a bit-exact model of them.
+`encode_block()`/`decode_block()` in `nic-app/tb/zfp_vectors.py` are a bit-exact model of the ZFP RTL; any change to the cores' output needs a matching change there.
 
-`trunc_codec.v` (the earlier fp32 -> bf16 truncation test) is no longer built, so `experiments/trunc_udp.py` won't pass until it is reworked for ZFP.
+End-to-end test in the full simulation (host1 sends float datagrams, host0 checks each one byte for byte against the model, plus passthrough cases):
+
+```sh
+simbricks-run --verbose experiments/zfp_udp.py                 # NIC built with the default W=29
+ZFP_W=45 simbricks-run --verbose experiments/zfp_udp.py        # after ZFP_BLOCK_BITS=45 ./setup.sh corundum
+scripts/show_output.py -s host0 -g recv:
+tcpdump -nn -r out/zfp-w29-nosync/0/switch.pcap udp            # compressed sizes on the wire
+```
+
+`trunc_codec.v` (the earlier fp32 -> bf16 truncation test) is no longer built.
 
 FYI, interrupted runs can leave sims running (sync-mode QEMU ignores SIGTERM). Check with `pgrep -af 'simb_|qemu-system'` and `kill -9` anything left running.

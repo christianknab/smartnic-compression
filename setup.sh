@@ -4,6 +4,7 @@
 #
 #   ./setup.sh            # everything (deps env corundum image)
 #   ./setup.sh corundum   # just rebuild simb_corundum after RTL/adapter edits
+#   ZFP_BLOCK_BITS=45 ./setup.sh corundum   # ... with a non-default ZFP rate
 #   ./setup.sh image      # just rebuild the guest image after driver edits
 #
 # everything goes in $SIMB_ROOT (./.simbricks).
@@ -73,6 +74,10 @@ step_corundum() {
     local app_vflags="-GAPP_ENABLE=1 -GAPP_ID=1398407169 -GAPP_CTRL_ENABLE=0 \
 -GAPP_DMA_ENABLE=0 -GAPP_AXIS_DIRECT_ENABLE=0 -GAPP_AXIS_SYNC_ENABLE=0 \
 -GAPP_AXIS_IF_ENABLE=1 -GAPP_STAT_ENABLE=0 -y $APP_RTL"
+    # ZFP bits per block of 4 floats (21, 29 or 45); default in zfp_config.vh
+    if [ -n "${ZFP_BLOCK_BITS:-}" ]; then
+        app_vflags+=" +define+ZFP_BLOCK_BITS=$ZFP_BLOCK_BITS"
+    fi
     # component-corundum's Makefile doesn't track RTL dependencies: once
     # obj_dir exists, edited Verilog (or changed flags) is silently ignored.
     # Force re-verilation.
