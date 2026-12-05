@@ -7,14 +7,20 @@ Reads DIR/lat.txt (cycle timestamps of each frame's first/last beat into and
 out of zfp_tx_codec and zfp_rx_codec, with no stalls and one frame in flight)
 and DIR/expected.json (frame names, compressed or not).
 
-    head  = first beat out - first beat in   delay the codec puts in front of the frame
-    tail  = last beat out  - last beat in    when the frame is done, after its input is
+    head  = first beat out - first beat in       delay before the frame's first byte
+    tail  = last beat out  - last beat in        when the frame is done, after its input is
+    total = last beat out  - first beat in + 1   cycles the frame spends in the codec
+    added = total - baseline beats               what the codec adds to the whole frame
 
-An unmodified Corundum has neither codec, so for a compressed frame head and
-tail are the time compression adds on each side. Passthrough frames show what
-the codecs cost traffic that isn't compressed. On RX the tail includes writing
-out the decompressed data (more beats out than in), which a real link would
-mostly overlap with receiving the compressed frame.
+The baseline is how long the uncompressed frame takes to stream past that point
+without a codec (8 bytes per beat, one beat per cycle): its input beats on TX,
+its output beats on RX. An unmodified Corundum has neither codec, so for a
+compressed frame head and added are what compression costs on each side.
+Passthrough frames show what the codecs cost traffic that isn't compressed.
+
+Use added rather than tail on RX: the RX codec throttles its input (it writes
+out about 4x more beats than it reads), so the last input beat arrives late and
+the tail looks shorter than the time the frame really spends there.
 """
 
 import argparse
@@ -52,33 +58,40 @@ def main() -> None:
         r["rx_tail"] = r["rx_out1"] - r["rx_in1"]
         r["in_beats"] = (r["in_len"] + 7) // 8
         r["wire_beats"] = (r["rx_in_len"] + 7) // 8
+        r["out_beats"] = (r["rx_out_len"] + 7) // 8
+        r["tx_total"] = r["tx_out1"] - r["tx_in0"] + 1
+        r["rx_total"] = r["rx_out1"] - r["rx_in0"] + 1
+        r["tx_added"] = r["tx_total"] - r["in_beats"]
+        r["rx_added"] = r["rx_total"] - r["out_beats"]
         rows.append(r)
 
     out = args.csv or args.dir / "latency.csv"
-    keys = ["name", "compressed", "in_len", "tx_out_len", "rx_out_len", "in_beats", "wire_beats",
-            "tx_head", "tx_tail", "rx_head", "rx_tail"]
+    keys = ["name", "compressed", "in_len", "tx_out_len", "rx_out_len",
+            "in_beats", "wire_beats", "out_beats",
+            "tx_head", "tx_tail", "tx_total", "tx_added",
+            "rx_head", "rx_tail", "rx_total", "rx_added"]
     with out.open("w", newline="") as f:
         cw = csv.DictWriter(f, fieldnames=["w"] + keys)
         cw.writeheader()
         for r in rows:
             cw.writerow({"w": w, **{k: r[k] for k in keys}})
 
-    print(f"\nLatency, W={w}, clock {args.clock_mhz:g} MHz ({ns:g} ns/cycle), in cycles [ns]:")
-    hdr = f"  {'frame':<26} {'in B':>5} {'wire B':>6}  {'TX head':>9} {'TX tail':>9}  {'RX head':>9} {'RX tail':>9}"
+    print(f"\nLatency, W={w}, clock {args.clock_mhz:g} MHz ({ns:g} ns/cycle), in cycles:")
+    cols = ("tx_head", "tx_tail", "tx_total", "tx_added", "rx_head", "rx_tail", "rx_total", "rx_added")
+    hdr = (f"  {'frame':<26} {'in B':>5} {'wire B':>6} {'beats':>9}  "
+           + " ".join(f"{c:>8}" for c in cols))
     comp = sorted((r for r in rows if r["compressed"]), key=lambda r: r["in_len"])
+    print("compressed frames (beats = in/wire/out):\n" + hdr)
     for r in comp:
-        if r is comp[0]:
-            print("compressed frames:\n" + hdr)
-        print(f"  {r['name']:<26} {r['in_len']:>5} {r['tx_out_len']:>6}  "
-              + "  ".join(f"{r[k]:>4} [{r[k] * ns:>4.0f}]".rjust(9) for k in ("tx_head", "tx_tail"))
-              + "  "
-              + "  ".join(f"{r[k]:>4} [{r[k] * ns:>4.0f}]".rjust(9) for k in ("rx_head", "rx_tail")))
+        beats = f"{r['in_beats']}/{r['wire_beats']}/{r['out_beats']}"
+        print(f"  {r['name']:<26} {r['in_len']:>5} {r['tx_out_len']:>6} {beats:>9}  "
+              + " ".join(f"{r[c]:>8}" for c in cols))
 
     def stats(group: list[dict], label: str) -> None:
         if not group:
             return
         parts = []
-        for k in ("tx_head", "tx_tail", "rx_head", "rx_tail"):
+        for k in ("tx_head", "tx_added", "rx_head", "rx_added"):
             v = [r[k] for r in group]
             parts.append(f"{k} {min(v)}-{max(v)} (median {statistics.median(v):g})")
         print(f"{label} ({len(group)} frames), cycles: " + ", ".join(parts))
@@ -89,10 +102,15 @@ def main() -> None:
     full = [r for r in comp if r["in_len"] == max(c["in_len"] for c in comp)]
     if full:
         r = full[0]
-        print(f"full-size frame ({r['in_len']} B -> {r['tx_out_len']} B): "
-              f"TX adds {r['tx_head']} cycles ({r['tx_head'] * ns:.0f} ns) before the first byte, "
-              f"RX adds {r['rx_head']} cycles ({r['rx_head'] * ns:.0f} ns); "
-              f"one way head total {(r['tx_head'] + r['rx_head']) * ns:.0f} ns")
+        print(f"full-size frame ({r['in_len']} B -> {r['tx_out_len']} B on the wire):")
+        print(f"  TX: first byte +{r['tx_head']} cycles ({r['tx_head'] * ns:.0f} ns), "
+              f"whole frame {r['tx_total']} vs {r['in_beats']} cycles -> "
+              f"+{r['tx_added']} ({r['tx_added'] * ns:.0f} ns)")
+        print(f"  RX: first byte +{r['rx_head']} cycles ({r['rx_head'] * ns:.0f} ns), "
+              f"whole frame {r['rx_total']} vs {r['out_beats']} cycles -> "
+              f"+{r['rx_added']} ({r['rx_added'] * ns:.0f} ns)")
+        print(f"  one way: first byte +{(r['tx_head'] + r['rx_head']) * ns:.0f} ns, "
+              f"whole frame +{(r['tx_added'] + r['rx_added']) * ns:.0f} ns")
     print(f"-> {out}")
 
 
