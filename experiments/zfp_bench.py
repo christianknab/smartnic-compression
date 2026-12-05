@@ -131,15 +131,22 @@ host0, nic0 = add_host("host0", "10.0.0.1")
 host1, nic1 = add_host("host1", "10.0.0.2")
 
 common = f"--mode {MODE} --w {W} --pkt {PKT} --data {data_arg} --timeout 60"
+# host0 finishes first in both benchmarks. In a synchronized run, once its
+# QEMU exits the other simulators can't advance, so host1 would hang before
+# printing its results: give host1 a moment (simulated time) to finish first.
+# The run still hangs at shutdown; scripts/run_sync.py ends it once both
+# hosts have printed.
+HOST0_LINGER = "sleep 0.05"
 if BENCH == "stream":
     add_app(host0, [
         # room for a burst while the single guest core is busy decompressing
         "sysctl -q -w net.core.rmem_max=16777216",
         f"/tmp/guest/zbench recv {common}",
+        HOST0_LINGER,
     ])
     add_app(host1, [f"/tmp/guest/zbench send {nic0._ip} {common} --count {COUNT} --rate-mbps {RATE}"])
 else:
-    add_app(host0, [f"/tmp/guest/zbench echo {common}"])
+    add_app(host0, [f"/tmp/guest/zbench echo {common}", HOST0_LINGER])
     add_app(host1, [f"/tmp/guest/zbench pingpong {nic0._ip} {common} --count {COUNT}"])
 
 # 2. Simulation Configuration (Map Components to Simulators)

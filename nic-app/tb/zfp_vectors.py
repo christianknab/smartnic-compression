@@ -4,6 +4,9 @@
     zfp_vectors.py gen DIR --block-bits W [--seed N]
         writes DIR/frames.mem, DIR/desc.mem (read by the testbench) and
         DIR/expected.json
+    zfp_vectors.py gen DIR --block-bits W --stream PL --count N [--unmarked]
+        instead: N UDP frames with PL-byte float payloads, marked for
+        compression (or not, with --unmarked), for run.sh --throughput
     zfp_vectors.py check DIR [--skip-payload]
         compares DIR/got.txt (written by the testbench) against
         DIR/expected.json; exit status 1 on any mismatch
@@ -396,10 +399,23 @@ def make_frames(rng: random.Random) -> list[tuple[str, bytes, tuple]]:
 
 # ------------------------------------------------------------------ main
 
-def gen(d: Path, w: int, seed: int) -> None:
+def stream_frames(rng: random.Random, pl: int, count: int,
+                  marked: bool) -> list[tuple[str, bytes, tuple]]:
+    """count same-size UDP frames, each with its own float payload."""
+    assert pl % 4 == 0 and 16 <= pl <= 1472, pl
+    frames = []
+    for i in range(count):
+        f, cmd = udp_frame(float_payload(rng, pl // 4), ident=i,
+                           tos=TOS_MARK if marked else 0)
+        frames.append((f"udp {pl}B" + ("" if marked else " unmarked"), f, cmd))
+    return frames
+
+
+def gen(d: Path, w: int, seed: int, stream: int = 0, count: int = 0,
+        marked: bool = True) -> None:
     d.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
-    frames = make_frames(rng)
+    frames = stream_frames(rng, stream, count, marked) if stream else make_frames(rng)
 
     mem, desc, exp = [], [len(frames)], []
     for name, f, cmd in frames:
@@ -486,6 +502,11 @@ def main() -> int:
     g.add_argument("dir", type=Path)
     g.add_argument("--block-bits", type=int, required=True)
     g.add_argument("--seed", type=int, default=1)
+    g.add_argument("--stream", type=int, default=0, metavar="PL",
+                   help="N frames of PL payload bytes instead of the test mix")
+    g.add_argument("--count", type=int, default=200)
+    g.add_argument("--unmarked", action="store_true",
+                   help="with --stream: not marked, so the codecs pass them through")
     c = sub.add_parser("check")
     c.add_argument("dir", type=Path)
     c.add_argument("--skip-payload", action="store_true",
@@ -494,7 +515,7 @@ def main() -> int:
                         "encode_block/decode_block haven't caught up yet)")
     a = p.parse_args()
     if a.cmd == "gen":
-        gen(a.dir, a.block_bits, a.seed)
+        gen(a.dir, a.block_bits, a.seed, a.stream, a.count, not a.unmarked)
         return 0
     return check(a.dir, check_payload=not a.skip_payload)
 
