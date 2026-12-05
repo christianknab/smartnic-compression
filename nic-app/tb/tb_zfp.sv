@@ -8,6 +8,15 @@
 // zfp_vectors.py check compares against its reference model. Protocol errors
 // seen here (tid mismatches, holes in tkeep, missing or extra frames) are
 // reported directly and make the run fail.
+//
+// With +lat (run.sh --latency): no gaps or stalls, and a frame enters only
+// once the previous one has left the RX codec, so nothing queues. Each codec's
+// first/last beat in and out per frame goes to lat.txt (latency.py reads it).
+//
+// With +tput (run.sh --throughput): no gaps or stalls and no pacing, so frames
+// go back to back; the RX source starts once every frame is on the wire, so
+// the RX codec gets back-to-back input too. Same lat.txt (throughput.py), plus
+// the cycles mqnic_egress held off the TX codec, in sim.log.
 
 `timescale 1ns / 1ps
 
@@ -38,6 +47,19 @@ logic [31:0] desc [0:4*MAX_FRAMES];
 int n_frames = 0;
 int errors = 0;
 int fd;
+bit lat_mode = 1'b0;
+bit tput_mode = 1'b0;
+bit nostall = 1'b0;    // lat_mode || tput_mode
+int tx_bp = 0;         // cycles the TX codec had output and mqnic_egress wasn't ready
+
+// +lat timestamps (cycles), per frame: first/last beat into and out of each codec
+int t_tx_in0 [0:MAX_FRAMES-1], t_tx_in1 [0:MAX_FRAMES-1];
+int t_tx_out0 [0:MAX_FRAMES-1], t_tx_out1 [0:MAX_FRAMES-1];
+int t_rx_in0 [0:MAX_FRAMES-1], t_rx_in1 [0:MAX_FRAMES-1];
+int t_rx_out0 [0:MAX_FRAMES-1], t_rx_out1 [0:MAX_FRAMES-1];
+int tx_out_len [0:MAX_FRAMES-1], rx_out_len [0:MAX_FRAMES-1];
+int cycles = 0;
+int o_n = 0;
 
 function automatic int f_addr(int f); return desc[1+4*f]; endfunction
 function automatic int f_len(int f); return desc[1+4*f+1]; endfunction
@@ -99,6 +121,31 @@ logic        o_tready = 1'b0;
 logic [7:0]  o_tid, o_tdest;
 logic [0:0]  o_tuser;
 
+`ifdef ZFP_TB_BYPASS
+// Baseline for run.sh --throughput: both codecs replaced by wires, so the chain
+// is plain Corundum (mqnic_egress only). Only unmarked frames make sense here.
+assign c_tdata = tx_tdata;
+assign c_tkeep = tx_tkeep;
+assign c_tvalid = tx_tvalid;
+assign tx_tready = c_tready;
+assign c_tlast = tx_tlast;
+assign c_tid = tx_tid;
+assign c_tdest = 8'd0;
+assign c_tuser = 1'b0;
+assign cc_csum_enable = cmd_csum_enable;
+assign cc_csum_start = cmd_csum_start;
+assign cc_csum_offset = cmd_csum_offset;
+assign cc_valid = cmd_valid;
+assign cmd_ready = cc_ready;
+assign o_tdata = r_tdata;
+assign o_tkeep = r_tkeep;
+assign o_tvalid = r_tvalid;
+assign r_tready = o_tready;
+assign o_tlast = r_tlast;
+assign o_tid = r_tid;
+assign o_tdest = 8'd0;
+assign o_tuser = 1'b0;
+`else
 zfp_tx_codec #(
     .UDP_PORT(`ZFP_UDP_PORT),
     .DSCP(`ZFP_DSCP),
@@ -143,6 +190,7 @@ tx_inst (
     .m_axis_cmd_valid(cc_valid),
     .m_axis_cmd_ready(cc_ready)
 );
+`endif
 
 mqnic_egress #(
     .TX_CHECKSUM_ENABLE(1),
@@ -182,6 +230,7 @@ egress_inst (
     .tx_csum_cmd_ready(cc_ready)
 );
 
+`ifndef ZFP_TB_BYPASS
 zfp_rx_codec #(
     .UDP_PORT(`ZFP_UDP_PORT),
     .BLOCK_BITS(`ZFP_BLOCK_BITS),
@@ -212,6 +261,7 @@ rx_inst (
     .m_axis_tdest(o_tdest),
     .m_axis_tuser(o_tuser)
 );
+`endif
 
 /*
  * TX data source
@@ -224,6 +274,8 @@ always @(posedge clk) begin
         tx_tvalid <= 1'b0;
     end else begin
         if (tx_tvalid && tx_tready) begin
+            if (tx_pos == 0) t_tx_in0[tx_f] = cycles;
+            if (tx_tlast) t_tx_in1[tx_f] = cycles;
             tx_pos = tx_pos + 8;
             if (tx_pos >= f_len(tx_f)) begin
                 tx_pos = 0;
@@ -231,7 +283,9 @@ always @(posedge clk) begin
             end
         end
         if (!tx_tvalid || tx_tready) begin
-            if (tx_f < n_frames && chance(IN_PCT)) begin
+            // +lat: a frame's beats back to back, the next frame only once
+            // this one has come out of the RX codec
+            if (tx_f < n_frames && (lat_mode ? (tx_pos != 0 || o_n == tx_f) : (tput_mode || chance(IN_PCT)))) begin
                 for (int i = 0; i < 8; i++) begin
                     tx_tdata[i*8 +: 8] <= tx_pos + i < f_len(tx_f) ? frames[f_addr(tx_f) + tx_pos + i] : 8'd0;
                     tx_tkeep[i] <= tx_pos + i < f_len(tx_f);
@@ -259,7 +313,7 @@ always @(posedge clk) begin
             cmd_f = cmd_f + 1;
         end
         if (!cmd_valid || cmd_ready) begin
-            if (cmd_f < n_frames && chance(IN_PCT)) begin
+            if (cmd_f < n_frames && (nostall || chance(IN_PCT))) begin
                 cmd_csum_enable <= desc[1+4*cmd_f+2][0];
                 cmd_csum_start <= desc[1+4*cmd_f+3][15:8];
                 cmd_csum_offset <= desc[1+4*cmd_f+3][7:0];
@@ -267,6 +321,26 @@ always @(posedge clk) begin
             end else begin
                 cmd_valid <= 1'b0;
             end
+        end
+    end
+end
+
+/*
+ * TX codec output timestamps (+lat)
+ */
+int c_n = 0;
+int c_bytes = 0;
+
+always @(posedge clk) begin
+    if (!rst && c_tvalid && !c_tready) tx_bp++;
+    if (!rst && c_tvalid && c_tready) begin
+        if (c_bytes == 0) t_tx_out0[c_n] = cycles;
+        c_bytes += $countones(c_tkeep);
+        if (c_tlast) begin
+            t_tx_out1[c_n] = cycles;
+            tx_out_len[c_n] = c_bytes;
+            c_bytes = 0;
+            c_n++;
         end
     end
 end
@@ -312,7 +386,7 @@ always @(posedge clk) begin
                 w_n++;
             end
         end
-        w_tready <= chance(OUT_PCT);
+        w_tready <= nostall || chance(OUT_PCT);
     end
 end
 
@@ -331,6 +405,8 @@ always @(posedge clk) begin
         r_tvalid <= 1'b0;
     end else begin
         if (r_tvalid && r_tready) begin
+            if (r_pos == 0) t_rx_in0[r_f] = cycles;
+            if (r_tlast) t_rx_in1[r_f] = cycles;
             r_pos = r_pos + 8;
             if (r_pos >= r_plen(r_f)) begin
                 r_pos = 0;
@@ -338,7 +414,7 @@ always @(posedge clk) begin
             end
         end
         if (!r_tvalid || r_tready) begin
-            if (r_f < w_n && chance(IN_PCT)) begin
+            if (r_f < w_n && (tput_mode ? w_n == n_frames : (lat_mode || chance(IN_PCT)))) begin
                 for (int i = 0; i < 8; i++) begin
                     r_tdata[i*8 +: 8] <= r_pos + i < w_len[r_f] ? wmem[w_start[r_f] + r_pos + i] : 8'd0;
                     r_tkeep[i] <= r_pos + i < r_plen(r_f);
@@ -358,7 +434,7 @@ end
  */
 logic [7:0] obuf [0:4095];
 int o_len = 0;
-int o_n = 0;
+// o_n (RX output frame count) is declared at the top: +lat paces the TX source on it
 
 always @(posedge clk) begin
     if (rst) begin
@@ -373,6 +449,7 @@ always @(posedge clk) begin
                 $display("ERROR: output frame %0d: tkeep %b (last %0d)", o_n, o_tkeep, o_tlast);
                 errors++;
             end
+            if (o_len == 0) t_rx_out0[o_n] = cycles;
             for (int i = 0; i < 8; i++) begin
                 if (o_tkeep[i] && o_len < 4096) begin
                     obuf[o_len] = o_tdata[i*8 +: 8];
@@ -385,19 +462,19 @@ always @(posedge clk) begin
                     $fwrite(fd, "%02x", obuf[j]);
                 end
                 $fwrite(fd, "\n");
+                t_rx_out1[o_n] = cycles;
+                rx_out_len[o_n] = o_len;
                 o_len = 0;
                 o_n++;
             end
         end
-        o_tready <= chance(OUT_PCT);
+        o_tready <= nostall || chance(OUT_PCT);
     end
 end
 
 /*
  * Main
  */
-int cycles = 0;
-
 always @(posedge clk) begin
     cycles <= cycles + 1;
 end
@@ -408,6 +485,9 @@ initial begin
     if ($value$plusargs("seed=%d", seed)) begin
         rng = seed == 0 ? 1 : seed;
     end
+    lat_mode = $test$plusargs("lat");
+    tput_mode = $test$plusargs("tput");
+    nostall = lat_mode || tput_mode;
 
     $readmemh("frames.mem", frames);
     $readmemh("desc.mem", desc);
@@ -435,6 +515,20 @@ initial begin
     end
 
     $fclose(fd);
+    if (tput_mode) begin
+        $display("tput: tx backpressure %0d cycles", tx_bp);
+    end
+    if (nostall) begin
+        // one line per frame: in_len tx_in0 tx_in1 tx_out0 tx_out1 tx_out_len
+        //                     rx_in_len rx_in0 rx_in1 rx_out0 rx_out1 rx_out_len
+        fd = $fopen("lat.txt", "w");
+        for (int f = 0; f < o_n && f < w_n; f++) begin
+            $fwrite(fd, "%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d\n", f, f_len(f),
+                t_tx_in0[f], t_tx_in1[f], t_tx_out0[f], t_tx_out1[f], tx_out_len[f],
+                r_plen(f), t_rx_in0[f], t_rx_in1[f], t_rx_out0[f], t_rx_out1[f], rx_out_len[f]);
+        end
+        $fclose(fd);
+    end
     $display("tb_zfp: W=%0d, %0d frames, %0d cycles, %0d errors",
         `ZFP_BLOCK_BITS, n_frames, cycles, errors);
     if (errors != 0) begin
