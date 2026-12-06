@@ -9,4 +9,4 @@ scripts/build/
 # scripts/collect.py output
 results.csv
 
-out/*/0/tmp/shm/
+out/*/*/tmp/shm/
