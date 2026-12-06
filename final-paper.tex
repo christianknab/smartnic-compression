@@ -1,0 +1,392 @@
+\documentclass[sigconf, 10pt, nonacm]{acmart}
+\settopmatter{printfolios=true, printccs=false, printacmref=false}
+\title{SmartNIC Compression}
+\usepackage{luacolor}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{lua-ul}
+\usepackage{bytefield}
+\author{Christian Knab}
+\affiliation{%
+  \institution{cknab2@illinois.edu}
+  % \city{City}
+  % \country{Country}
+}
+
+\author{Sean Grant}
+\affiliation{%
+  \institution{seanug2@illinois.edu}
+  % \city{City}
+  % \country{Country}
+}
+
+% \begin{abstract}
+% This template illustrates the required formatting. See the call for papers for
+% submission requirements, scope, review criteria, anonymity rules, and policies.
+% \end{abstract}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+
+Compressing data is a common practice to reduce payload size before network transmission. For example, HTTP supports common compression algorithms in order to decrease file sizes, which reduces page loading times and saves network bandwidth  ~\cite{http-comp-1, http-comp-2}. This type of lossless compression is commonly used for files, JavaScript, CSS, JSON, and HTML.
+
+While lossless compression is essential for data like text and code, high bandwidth use cases like video and audio streaming, image serving, and distributed AI systems are tolerant to high ratio lossy compression schemes. It is becoming more important to achieve low end-to-end latency as more products require real-time streaming, such as in video conferencing, gaming, VR, and telesurgery ~\cite{low-latency-video}.
+
+In particular, scientific computing generates massive volumes of high-precision multi-dimensional data from instruments and numerical simulations \cite{radio-astronomy} and have a particular need for researchers to easily share and distribute high-precision datasets \cite{illini-lossy}. Zfp \cite{zfp}, an open-source, high speed compression/decompression library and number format designed for multi-dimensional floating-point and integer arrays, is an example of the kind of algorithm that provides an effective way to reduce the I/O and compute bottlenecks introduced by large scientific datasets.
+
+However, while compression decreases network bandwidth consumption and transmission latency, it introduces significant compute overhead on the host CPU for encoding and decoding this data. A common approach to mitigate this issue is to offload extra computation to network hardware, like a Smart NIC. Some Smart NICs combine general purpose CPU cores, like ARM, in their Smart NIC, while others use FPGAs to perform computation on the network packets.
+
+Existing literature has explored lossless compression using FPGA-based NICs ~\cite{offloadniccompress} and lossy/lossless compression using programmable DPUs. However, to the best of our knowledge, offloading lossy compression algorithms (like zfp) to an FPGA-based NIC remains an underexplored design space ~\cite{bluefieldcompression}.
+
+This project addresses this gap by extending the open source FPGA-based Corundum NIC ~\cite{corundum} to run the zfp compression and decompression algorithm on transmit and receive. In simulation, these two NICs will be connected over Ethernet to transmit and receive compressed data. Before the NIC transmits the packet, it compresses the payload, and on receive, it will decompress the payload and deliver the decompressed data to the application.
+
+This project will evaluate what payload sizes, compression amount, and data rate requirements determine how much a NIC running compression on scientific data can save bandwidth over the network and improve latency and resource utilization when compared to traditional software-based compression.
+
+
+\section{Related Work}
+
+Prior research has explored various forms of data compression offload on network hardware, particularly on FPGAs and DPU-based architectures.
+
+Programmable system-on-chip architectures like DPUs have implementations of lossy and lossless workloads. Notably, "Characterizing Lossy and Lossless Compression on Emerging BlueField DPU Architectures" ~\cite{bluefieldcompression} evaluates lossy algorithms like SZ3 and lossless algorithms like Deflate and zlib, on these new DPU architectures. Similarly, commercial platforms offer fixed-function hardware acceleration, such as NVIDIA BlueField's DOCA Compress and Intel's QuickAssist Technology (QAT) to accelerate Deflate and LZ4 compression.
+
+On the FPGA side, studies like "An Offloading Architecture of Lossless Compression Based on Smart NIC" ~\cite{offloadniccompress} demonstrate the benefits of offloading lossless compression algorithms like LZ4 to an FPGA SmartNIC to handle large file transfers and reduce host CPU load. However, these lossFPGA implementations do not evaluate or target lossy compression schemes.
+
+While these works establish a foundation for offloading compression from the host, there is a lack of benchmarked exploration for offloading lossy floating-point compression onto an FPGA-based NIC. This work bridges that gap by implementing and evalutating Zfp lossy compression directly on the datapath of an open-source FPGA NIC, and provides direction if lossy compression offloading is worthwhile.
+
+
+\section{Challenges}
+
+The primary issue faced in developing this project has been finding a suitable realistic lossy compression algorithm for implementation in hardware. Initial plans focused on leveraging existing hardware implemented algorithms and do a thorough review comparing various accelerated algorithms. Both SZ and H.264 implementations were explored, however existing opensource implementations were found to be incomplete or otherwise non-functional. This left us to implement our own lossy compression accelerator. Two algorithms were explored, a 1-D lorenzo predictor and 1-D ZFP. Implementation of the Lorenzo predictor was discovered to require high hardware overhead due to multiple floating point multiplications, and loop carried dependencies which would reduce throughput. ZFP was implemented and addressed the short comings of previous attempts. ZFP's algorithm has no loop-carried dependencies, allowing it to be parallelized and pipelined to match NIC line rate.
+
+Another issue that we face is the lack of modifiable, open source Smart NICs where we can easily grab the data to be sent over the network and compress it before transmission. The best open source NIC is Corundum, developed by Alex Forencich ~\cite{corundum}. However, because it is not a Smart NIC, it does not handle the TCP/IP protocol stack. This means we will have to extract the payload, compress the data, and modify the headers and checksum before transmission and on receive. This complicates things because in theory it adds more work to the NIC than just adding compression, and since the CPU handles TCP/IP protocol, we will not be able to evaluate what a true Smart NIC setup can do. However, we can still make reasonable comparisons when the compression moves from CPU to NIC.
+
+Another issue we will face is that in order to get accurate throughput and latency measurements, we will have to put the simulation in synchronized mode. The simulation will run very slow because it will only be able to run as fast as the slowest simulated device - the NIC. The NIC needs 250 million clock cycles per simulated second (it runs at 250 MHz). However, during initial testing, we were getting around 66,000 cycles per second. So, its around 3,800x slower, which means everything on the simulated Linux machine will be that much slower. We will look into checkpointing host state after booting which should remove the bulk of the slowdown, but that may force us to use gem5, which is slower than QEMU.
+
+
+\section{Design}
+We begin by first discussing the selection criteria for the compression algorithim chosen, 
+\subsection{Compression Algorithm}
+% Selecting ZFP, other options explored
+Lossy compression algorithms cover a wide variety of use cases, compression ratios, and computational methods. When considering a bump-in-the-wire architecture within a NIC, two primary considerations become apparent, first most is the throughput of the algorithm, and second is compression ratio. Throughput is vital as reduction in NIC throughput directly counteracts any benefits created by transmitting less data through compression. Complementary to throughput, compression ratio determines the maximum benefit gained through implementation of hardware compression. Influenced by the constraining factors, we considered two candidate algorithms: SZ, and ZFP compression. 
+
+SZ compression combines a Lorenzo predictor in tandem with a Huffman encoder to achieve compression ratios between 3:1 and 400:1. The Lorenzo predictor uses previous data samples to predict the next data point based on linear and polynomial relationships. Data that cannot be predicted within a specified error margin is compressed losslessly with a Huffman encoder. Due to the causal nature of the Lorenzo predictor, data compression cannot be computed in parallel, significantly hampering overall throughput.
+
+ZFP compression achieves compression ratios between 2.8:1 and 6.1:1 through the use of a high speed separable near-orthogonal transform similar in nature to the discrete cosine transform. In opposition to the DCT, ZFP avoids floating point multiplication, instead relying on integer arithmetic. Additionally ZFP compression carries no loop dependencies, meaning n sets of 4 data points can be compressed and computed in parallel. Parallelism gives ZFP an unlimited throughput, meaning it can match input and output rates of the system.
+
+\subsection{ZFP Compression and Decompression in Hardware}
+% details of ZFP compression design for hitting line rate etc
+When considering a hardware implementation of ZFP we were careful to design in order to meet the full capability of the ZFP algorithm. The first consideration was to be able to consume data as fast as available. 
+
+
+\section{Implementation}
+\subsection{Corundum Interface}
+% Where in Corundum this lives, AXi etc,
+\subsection{AXI Interface}
+% Actual hardware choices that were chosen to meet the design 
+\subsection{Software Implementation}
+% Header field etc
+
+
+% \section{Solution Sketch}
+
+% Our proposed solution is implementing the ZFP compression algorithm within the existing open source Corundum NIC.
+
+% \begin{figure}[t]
+%   \centering
+%   \includegraphics[width=\linewidth]{assets/corundum.png}
+%   \caption{Corundum Block. ~\cite{corundum}}
+%   \label{fig:corundum-block}
+% \end{figure}
+
+% \begin{figure}[t]
+%   \centering
+%   \includegraphics[width=\linewidth]{assets/zfp_comp_axi.png}
+%   \caption{ZFP Application Block. }
+%   \label{fig:zfp-app}
+% \end{figure}
+
+% \begin{figure}[t]
+%   \centering
+%   \includegraphics[width=\linewidth]{assets/zfp_module.png}
+%   \caption{ZFP Compression Module. }
+%   \label{fig:zfp-module}
+% \end{figure}
+
+% \subsection{Nic Integration}
+% Within the Corundum NIC, packets leaving and entering the NIC are passed through the "APP" block as highlighted in Figure \ref{fig:corundum-block}. Corundum provides interfaces within the App block for implementing custom NIC features, making this the ideal spot to implement the compressor and decompressor. Downstream from this block, Corundum features hardware checksum offloading, which will be leveraged to calculate the correct checksum of the newly compressed data.
+
+% \subsection{Compression Application Block}
+% Figure \ref{fig:zfp-app} depicts the Compression Application Block that is inserted into the Corundum APP block and matches the NIC's AXI stream interface. The block contains a set of 4 ZFP compression modules as seen in Figure \ref{fig:zfp-module}. Each module takes 4 32-bit floating point values every cycle and compresses them to between 21 and 45 bits depending on user settings. A total of 4 modules are required as the input is 512 bits wide, yielding 16 32-bit values. This was chosen to meet line rate and prevent performance degradation from the addition of compression. At the start of a new packet, the header is buffered to be output with the compressed data. The Compression Block buffers outputs until 512 bits have been buffered, at which point an AXI send is processed. The first send of the packet will be the buffered header followed by subsequent data until 512 bits are reached.
+
+% In order to compress without degrading performance of the NIC, the Compression Block has been designed to take inputs at line rate. The outputs will occur slower than line rate simply due to the fact that less data is output than input.
+
+% \subsection {Decompression Application Block}
+% The Decompression Application Block is implemented in a similar manner to the Compression Block. There are two primary differences. First, the zfp module is a decompressor rather than a compressor, and second the decompressor outputs much more data than it takes as input. A single 512 bit input frame can have, at the highest compression ratio, up to 24 values to be decompressed. The input must be buffered to collect the fully aligned compressed data, which will then be decompressed. There will be the same number of zfp modules in the decompressor as the compressor, as this will match the 512 bit output frame size. The input buffer may require additional channels to support line rate inputs, which will result in higher than line rate output.
+
+% \subsection{Software Control}
+% The compression implementation will not compress all data traversing the NIC in order to stay general purpose. As such, a method to determine what packets to route through the compressor is needed. In order to distinguish which packets must be compressed and decompressed, we utilize the Differentiated Services Code Point (DSCP) ip header field \cite{cisco-dscp}, also reference in Figure \ref{fig:bitfield}. DSCP redefined IPv4's Type of Service (ToS) octet and provides a way to classify, prioritize, and manage network traffic for Quality of Service (QoS). The exact DSCP value is to be determined. On receiving said value, the modified NIC will route the packet through the compressor and decompressor. The application decides whether or not to set these DSCP bits.
+
+% In addition, the compressor has three compression ratios available, 2.84x, 4.41x, and 6.09x. The compressor must be configured to each mode. To do this, data is embedded in the first 6 bytes of the payload as given in \ref{fig:bitfield} The 6 byte addition is utilized to pad the UDP header to 48 bytes, which is a perfect multiple of the 16 byte ZFP module input, preventing the use of expensive data shift logic. To minimize inefficiency, 4 of these bytes can be used to store a uncompressed value in the event that the data sequence is not a perfect multiple of 4, reducing the occurrence of added padding.
+
+\begin{figure}[t]
+\begin{center}
+\begin{bytefield}{32}
+    \bitheader{0-31} \\
+    
+    % --- Ethernet II Header (14 bytes) ---
+    \wordbox{1}{Destination MAC (Bytes 0--3)} \\
+    \bitbox{16}{Dest MAC (Bytes 4--5)} & \bitbox{16}{Source MAC (Bytes 0--1)} \\
+    \wordbox{1}{Source MAC (Bytes 2--5)} \\
+    \bitbox{16}{EtherType} & 
+    
+    % --- IPv4 Header (20 bytes) ---
+    \bitbox{4}{Ver.} & \bitbox{4}{IHL} & \bitbox{8}{TOS / DSCP} \\
+    \bitbox{16}{Total Length} & \bitbox{16}{Identification} \\
+    \bitbox{3}{Flags} & \bitbox{13}{Fragment Offset} & \bitbox{8}{TTL} & \bitbox{8}{Protocol (17)} \\
+    \bitbox{16}{Header Checksum} & \bitbox{16}{Source IP (Bytes 0--1)} \\
+    \bitbox{16}{Source IP (Bytes 2--3)} & \bitbox{16}{Destination IP (Bytes 0--1)} \\
+    \bitbox{16}{Destination IP (Bytes 2--3)} & 
+    
+    % --- UDP Header (8 bytes) ---
+    \bitbox{16}{UDP Source Port} \\
+    \bitbox{16}{UDP Destination Port} & \bitbox{16}{UDP Length} \\
+    \bitbox{16}{UDP Checksum} & 
+    
+    % --- Payload / Padding (6 bytes blank) ---
+    \bitbox{8}{Comp Mode} 
+    \bitbox{8}{Blank Byte} \\
+    \wordbox{1}{Optional Value}
+    
+\end{bytefield}
+\end{center}
+\caption{Bit Field Map.}
+\label{fig:bitfield}
+\end{figure}
+
+% \begin{figure}[t]
+%   \centering
+%   \includegraphics[width=\linewidth]{assets/compression.drawio.png}
+%   \caption{Overview of our design.}
+%   \label{fig:outline-diagram}
+% \end{figure}
+
+% \section{Implementation Plan}
+
+% The overall experimental setup for our project is shown in Figure~\ref{fig:outline-diagram}. We use SimBricks, a prototyping and simulation framework to test heterogenous computer systems, to model our system end to end. SimBricks connects over PCIe QEMU (simulating a host Linux machine), Verilator (simulating Corundum and our zfp compression/decompression RTL), and a simulated network switch that forwards packets over Ethernet.
+
+% Our implementation will be compatible with the UDP connection protocol due to the project's focus on increasing effective bandwidth as well as to simplify the implementation. The UDP stack software will be utilized to packetize, create the UDP header, and send data to the NIC. The NIC will then compress the data packet, update the UDP header datalength, and calculate the packet checksum. This implementation approach is chosen as it serves as a drop-in integration, allowing currently existing software to utilize the advantages of lossy compression without major software modifications.
+
+% The NIC driver will be modified with new functions to allow applications to activate the compression algorithm filtered by UDP port number. Both the sender and receiver must have the compression enabled in order for the data to be compressed.
+
+
+\begin{table*}[t]
+  \centering
+  \begin{tabular}{ll}
+    \hline
+    \textbf{Metric} & \textbf{What it Shows} \\
+    \hline
+    \hline
+    Compression ratio & Bytes sent vs original payload \\
+    \hline
+    End to end latency & Compression + transfer + decompression time comparing CPU and FPGA \\
+    \hline
+    Throughput & File/Frame/Image/etc per second \\
+    \hline
+    CPU Utilization & Cycles spent on compression (how much does the FPGA remove) \\
+    \hline
+    FPGA Resource Utilization & Power and Area utilization \\
+    \hline
+    Effective Throughput & Uncompressed bits/sec of a compressed stream \\
+    \hline
+    \hline
+    Link Utilization & Percentage of max physical layer bandwidth used  \\
+    \hline
+  \end{tabular}
+\caption{The metrics we will gather.}
+\label{tab:metrics}
+\end{table*}
+
+\section{Evaluation Plan}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.9\linewidth,
+      height=6.5cm,
+      title={Effective Gbps in the Corundum NIC},
+      xlabel={Payload Size (Bytes)},
+      ylabel={Effective Throughput (Gbps)},
+      symbolic x coords={64, 256, 512, 1024, 1472},
+      xtick=data,
+      ymin=0,
+      ymax=18,
+      ymajorgrids=true,
+      grid style=dashed,
+      legend pos=south east,
+      nodes near coords,
+      nodes near coords style={
+        font=\tiny,
+        /pgf/number format/.cd,
+        fixed,
+        precision=2,
+        /tikz/.cd,
+        rotate=0,
+        anchor=south
+      }
+    ]
+
+      \addplot[blue, mark=*, thick] coordinates {
+        (64, 8.533333333)
+        (256, 13.12820513)
+        (512, 14.42253521)
+        (1024, 15.17037037)
+        (1472, 15.41361257)
+      };
+
+      \addplot[red, mark=square*, thick] coordinates {
+        (64, 6.095238095)
+        (256, 11.13043478)
+        (512, 13.2987013)
+        (1024, 14.5248227)
+        (1472, 14.94416244)
+      };
+
+      \legend{No Compression, SmartNIC Compression}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Effective Gbps of the Corundum NIC with no zfp compression module versus with the zfp compression module across different payload sizes from 64 to 1472 bytes. No compression has higher effective throughput because the compression in the NIC creates a bottleneck, delivering less bytes per cycle.}
+  \label{fig:payload-smartnic-compression}
+\end{figure}
+
+Table 1: Effective Gbps in the SmartNIC
+    as title implies, no comp has higher throughput as the compression in nic is the bottle neck. effectively makes "less bytes" delivered per cycle to the nic
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      ybar,
+      bar width=18pt,
+      title={End-to-End Latency to Send 1472 Bytes},
+      xlabel={Bytes Sent},
+      ylabel={Latency ($\mu$s)},
+      symbolic x coords={1472},
+      xtick=data,
+      ymin=0,
+      ymax=185,
+      enlarge x limits=0.6,
+      ymajorgrids=true,
+      grid style=dashed,
+      legend style={
+        at={(0.5,-0.22)},
+        anchor=north,
+        legend columns=-1,
+        /tikz/every even column/.append style={column sep=0.6cm}
+      },
+      nodes near coords,
+      nodes near coords style={
+        font=\tiny,
+        /pgf/number format/.cd,
+        fixed,
+        precision=2,
+        /tikz/.cd,
+        rotate=0,
+        anchor=south
+      }
+    ]
+
+      \addplot coordinates {(1472, 161.536)};
+      \addplot coordinates {(1472, 32.38)};
+      \addplot coordinates {(1472, 35.844)};
+
+      \legend{Cpu, NIC, None}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{End-to-end latency in microseconds to send 1472 bytes with Cpu compresion, NIC compresion, and no compression. Cpu compression takes about 5 times longer than offloading to the NIC.}
+  \label{fig:e2e-latency-1472}
+\end{figure}
+
+
+Table 2: end to end latency to send 1472 bytes
+    Application PING PONG latency, CPU is slow, no compression is slightly higher than NIC due at larger packet sizes table 1 effect is minimal, variation in the sim pushes it over the edge
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      ybar,
+      bar width=18pt,
+      title={Application-to-Application Goodput (1472 Bytes)},
+      xlabel={Compression},
+      ylabel={Goodput (Gbps)},
+      symbolic x coords={1472},
+      xtick=data,
+      ymin=0,
+      ymax=3.1,
+      enlarge x limits=0.6,
+      ymajorgrids=true,
+      grid style=dashed,
+      legend style={
+        at={(0.5,-0.22)},
+        anchor=north,
+        legend columns=-1,
+        /tikz/every even column/.append style={column sep=0.6cm}
+      },
+      nodes near coords,
+      nodes near coords style={
+        font=\tiny,
+        /pgf/number format/.cd,
+        fixed,
+        precision=2,
+        /tikz/.cd,
+        rotate=0,
+        anchor=south
+      }
+    ]
+
+      \addplot coordinates {(1472, 0.2687226563)};
+      \addplot coordinates {(1472, 2.613456055)};
+      \addplot coordinates {(1472, 2.60859375)};
+
+      \legend{Cpu, NIC, None}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Application-to-application goodput in Gbps for sending 1472 bytes using Cpu compresion, NIC compresion, and no compression settings. CPU compression degrades goodput due to added processing delay, whereas NIC offload and no compression achieve nearly identical throughput (within $\sim 0.2\%$--$0.5\%$).}
+  \label{fig:e2e-goodput-1472}
+\end{figure}
+
+Table 3: goodput
+    goodput = uncompressed application bytes dlivered / tranmission time
+    application to application. cpu comp is worst due to added delay. Nic and no compression are about the same 0.5 a percent
+
+
+The three workloads we test are 
+
+\begin{itemize}
+    \item No Compression
+    \item CPU Compression
+    \item NIC Compression
+\end{itemize}
+
+We will also do a maximum throughput test and we will
+\begin{itemize}
+    \item Monitor CPU utilization, network utilization, and effective bandwidth.
+    \item Measure sending (compression) and receiving (decompression).
+    \item Verify quality of received data.
+\end{itemize}
+
+The metrics we will gather are listed in Table~\ref{tab:metrics}
+
+
+\section{AI Use Acknowledgment}
+
+Up to this point, we have used AI in order to help us combine and configure QEMU and Corundum to work with SimBricks. There are a lot of weird configurations and incompatibilities with the environment that AI helped us brute force a solution for. Additionally AI has been used to help us get up to speed on the inner workings of the Corundum NIC, compression algorithms, and other low level communication protocols needed in this project. 
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{final-report}
+
+\end{document}

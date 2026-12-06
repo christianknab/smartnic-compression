@@ -1,0 +1,13 @@
+{
+ "_success": true,
+ "_from_log": "written by scripts/run_sync.py (sync run killed after results)",
+ "log": {
+  "output": [
+   {
+    "merged_output": [
+     "ZBENCH {\"role\": \"recv\", \"mode\": \"cpu\", \"w\": 29, \"pkt\": 1472, \"data\": \"/tmp/guest/32_2048.bin\", \"sent\": 2000, \"got\": 1978, \"verified\": 1978, \"corrupt\": 0, \"loss\": 0.011000, \"udp_payload_bytes\": 672520, \"elapsed_s\": 0.084648729, \"goodput_mbps\": 275.172, \"udp_mbps\": 63.559, \"cpu_user_s\": 0.076578, \"cpu_sys_s\": 0.008153, \"codec_s\": 0.081916, \"max_abs_err\": 0.00836153, \"max_rel_err\": 0.117998, \"rmse\": 0.0027579, \"psnr_db\": 25.953}"
+    ]
+   }
+  ]
+ }
+}

@@ -90,6 +90,9 @@ def collect_run(run: Path, link_gbps: float) -> dict | None:
     row.update(pcap_data_bytes(run / "switch.pcap"))
 
     payload = row.get("send_payload_bytes")
+    if payload is None and row.get("recv_sent") is not None:
+        # stream run without the sender's line (lost at shutdown in a sync run)
+        payload = row["recv_sent"] * row["pkt"]
     if payload is None and row.get("pp_replies") is not None:
         # ping-pong: every answered request crossed the wire twice
         payload = row["pp_replies"] * 2 * row["pkt"]

@@ -1,0 +1,14 @@
+{
+ "_success": true,
+ "_from_log": "written by scripts/run_sync.py (sync run killed after results)",
+ "log": {
+  "output": [
+   {
+    "merged_output": [
+     "ZBENCH {\"role\": \"echo\", \"mode\": \"raw\", \"w\": 0, \"pkt\": 256, \"data\": \"/tmp/guest/32_2048.bin\", \"echoed\": 1000, \"codec_s\": 0.000000}",
+     "ZBENCH {\"role\": \"pingpong\", \"mode\": \"raw\", \"w\": 0, \"pkt\": 256, \"data\": \"/tmp/guest/32_2048.bin\", \"count\": 1000, \"replies\": 1000, \"verified\": 1000, \"corrupt\": 0, \"lost\": 0, \"wire_udp_payload\": 256, \"rtt_min_us\": 26.671, \"rtt_median_us\": 26.676, \"rtt_p99_us\": 36.167, \"rtt_mean_us\": 29.472, \"rtt_max_us\": 111.843, \"codec_s\": 0.000000}"
+    ]
+   }
+  ]
+ }
+}
